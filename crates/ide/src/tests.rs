@@ -4100,6 +4100,208 @@ class Circle imp$0lements Shape {
     assert!(text.contains("public List<Point> points()"), "{text}");
 }
 
+/// 抽象方法签名里的类型和实现类已导入的同名不同包类型冲突时，冲突类型用全限定名，
+/// 其余无冲突类型照常加 import；生成后不再提示未实现抽象方法（openidea#15762）。
+#[test]
+fn assist_implement_methods_qualifies_conflicting_types_and_keeps_other_imports() {
+    let base = r#"
+//- /com/alibaba/fastjson/JSONObject.java
+package com.alibaba.fastjson;
+public class JSONObject {}
+//- /com/alibaba/fastjson2/JSONObject.java
+package com.alibaba.fastjson2;
+public class JSONObject {}
+//- /a/model/Extra.java
+package a.model;
+public class Extra {}
+//- /a/Handler.java
+package a;
+import a.model.Extra;
+import com.alibaba.fastjson2.JSONObject;
+import java.util.List;
+public interface Handler {
+    JSONObject handle(JSONObject input, List<JSONObject> batch, Extra extra);
+}
+"#;
+    let fx = fixture(&format!(
+        r#"{base}//- /b/MyHandler.java
+package b;
+import a.Handler;
+import com.alibaba.fastjson.JSONObject;
+public class MyHandler imp$0lements Handler {{
+    JSONObject existing;
+}}
+"#
+    ));
+    let text = assist(&fx, "implement_methods").unwrap();
+    assert!(
+        !text.contains("import com.alibaba.fastjson2.JSONObject;"),
+        "冲突类型不能加 import: {text}"
+    );
+    assert_eq!(text.matches("import a.model.Extra;").count(), 1, "{text}");
+    assert_eq!(text.matches("import java.util.List;").count(), 1, "{text}");
+    assert!(
+        text.contains(
+            "    public com.alibaba.fastjson2.JSONObject handle(com.alibaba.fastjson2.JSONObject input, List<com.alibaba.fastjson2.JSONObject> batch, Extra extra) {\n        return null;\n    }\n"
+        ),
+        "{text}"
+    );
+
+    // 套用生成结果后，抽象方法应已实现且不再报错
+    let after_source = text.replacen("implements", "imp$0lements", 1);
+    let after = fixture(&format!("{base}//- /b/MyHandler.java\n{after_source}"));
+    assert_eq!(assist(&after, "implement_methods"), None, "{text}");
+    let (file, _, _) = after.position();
+    let errors: Vec<_> = ide_diagnostics::diagnostics(
+        &after.db,
+        file,
+        &ide_diagnostics::DiagnosticsConfig::default(),
+    )
+    .into_iter()
+    .filter(|d| d.severity == ide_diagnostics::Severity::Error)
+    .collect();
+    assert!(
+        errors.is_empty(),
+        "生成后不应再有编译错误: {errors:?}\n{text}"
+    );
+}
+
+/// 签名里同时出现两个都尚未导入的同名不同包类：第一个导入后用简单名，第二个用全限定名。
+#[test]
+fn assist_implement_methods_qualifies_second_unimported_same_simple_name() {
+    let fx = fixture(
+        r#"
+//- /com/alibaba/fastjson/JSONObject.java
+package com.alibaba.fastjson;
+public class JSONObject {}
+//- /com/alibaba/fastjson2/JSONObject.java
+package com.alibaba.fastjson2;
+public class JSONObject {}
+//- /a/Converter.java
+package a;
+public interface Converter {
+    com.alibaba.fastjson.JSONObject convert(com.alibaba.fastjson2.JSONObject input);
+}
+//- /b/MyConverter.java
+package b;
+import a.Converter;
+public class MyConverter imp$0lements Converter {
+}
+"#,
+    );
+    let text = assist(&fx, "implement_methods").unwrap();
+    assert_eq!(
+        text.matches("import com.alibaba.fastjson.JSONObject;")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        !text.contains("import com.alibaba.fastjson2.JSONObject;"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "    public JSONObject convert(com.alibaba.fastjson2.JSONObject input) {\n        return null;\n    }\n"
+        ),
+        "{text}"
+    );
+}
+
+/// 成员类外层名冲突、类体自身内部类同名、以及方法类型参数界和遮蔽冲突都应写成全限定名。
+#[test]
+fn assist_implement_methods_qualifies_member_class_inner_class_and_type_param_conflicts() {
+    let fx = fixture(
+        r#"
+//- /com/a/Box.java
+package com.a;
+public class Box {}
+//- /com/b/Box.java
+package com.b;
+public class Box {
+    public static class Item {}
+}
+//- /com/b/Payload.java
+package com.b;
+public class Payload {}
+//- /com/b/Tag.java
+package com.b;
+public class Tag {}
+//- /a/Service.java
+package a;
+import com.b.Box;
+import com.b.Payload;
+import com.b.Tag;
+public interface Service {
+    Box.Item item();
+    <T extends Payload> void accept(T value);
+    <Tag> Tag tag(com.b.Tag raw);
+}
+//- /b/ServiceImpl.java
+package b;
+import a.Service;
+import com.a.Box;
+public class ServiceImpl imp$0lements Service {
+    static class Payload {}
+    Box existing;
+}
+"#,
+    );
+    let text = assist(&fx, "implement_methods").unwrap();
+    assert!(
+        text.contains("    public com.b.Box.Item item() {\n        return null;\n    }\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("    public <T extends com.b.Payload> void accept(T value) {\n    }\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("    public <Tag> Tag tag(com.b.Tag raw) {\n        return null;\n    }\n"),
+        "{text}"
+    );
+    assert!(!text.contains("import com.b.Box;"), "{text}");
+    assert!(!text.contains("import com.b.Payload;"), "{text}");
+    assert!(!text.contains("import com.b.Tag;"), "{text}");
+}
+
+/// 父类构造器的形参类型与子类已有 import 同名冲突时，生成构造器用全限定名。
+#[test]
+fn assist_generate_constructor_qualifies_conflicting_super_param_type() {
+    let fx = fixture(
+        r#"
+//- /com/alibaba/fastjson/JSONObject.java
+package com.alibaba.fastjson;
+public class JSONObject {}
+//- /com/alibaba/fastjson2/JSONObject.java
+package com.alibaba.fastjson2;
+public class JSONObject {}
+//- /a/Base.java
+package a;
+import com.alibaba.fastjson2.JSONObject;
+public class Base {
+    public Base(JSONObject data) {}
+}
+//- /b/Sub.java
+package b;
+import a.Base;
+import com.alibaba.fastjson.JSONObject;
+public class Sub$0 extends Base {
+    JSONObject local;
+}
+"#,
+    );
+    let text = assist(&fx, "generate_constructor").unwrap();
+    assert!(
+        text.contains("public Sub(com.alibaba.fastjson2.JSONObject data, JSONObject local)"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("import com.alibaba.fastjson2.JSONObject;"),
+        "{text}"
+    );
+}
+
 /// 泛型方法在父类里已经实现：两边的类型参数不是同一个，签名仍然相同；上界不同的才是另一个方法。
 #[test]
 fn assist_implement_methods_knows_inherited_generic_implementations() {
